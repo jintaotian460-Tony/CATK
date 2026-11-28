@@ -13,6 +13,7 @@ user-approved signal and time scope.
 """
 from __future__ import annotations
 
+import json
 import sys
 import threading
 from dataclasses import dataclass
@@ -22,7 +23,9 @@ from PySide6.QtCore import QObject, QThread, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -43,6 +46,7 @@ from core.assistant_analysis import (
     analyze, measurement_source_id,
 )
 from core.assistant_tools import AnalysisTools
+from core.claude_chats import ClaudeChats, ClaudeModel, ClaudeReply
 from core.desktop_chats import DesktopChats, DesktopProject, MAX_QUESTION, chat_url
 from core.project_agent import (
     BoundProject, ProjectAgent, ReferenceEvidence, bind_project,
@@ -121,6 +125,13 @@ class _DesktopRequest:
     thread_id: str = ''
     project: DesktopProject | None = None
     has_references: bool = False
+    backend: str = 'codex'
+    claude_op: str = ''
+    model: str = ''
+    effort: str = ''
+    cwd: Path | None = None
+    use_project_memory: bool = True
+    session_id: str = ''
 
 
 class _DesktopWorker(QObject):
@@ -128,9 +139,10 @@ class _DesktopWorker(QObject):
     failed = Signal(object, str)
     start_request = Signal(object)
 
-    def __init__(self, desktop: DesktopChats) -> None:
+    def __init__(self, desktop: DesktopChats, claude: ClaudeChats | None = None) -> None:
         super().__init__()
         self._desktop = desktop
+        self._claude = claude
         self.start_request.connect(self.run)
 
     @Slot(object)
@@ -139,7 +151,24 @@ class _DesktopWorker(QObject):
         try:
             if cancelled():
                 raise Cancelled('已取消。')
-            if request.thread_id:
+            if request.backend == 'claude':
+                if self._claude is None:
+                    raise BridgeError('Claude 后端不可用。')
+                if request.claude_op == 'models':
+                    result = self._claude.models(cancelled)
+                else:
+                    result = self._claude.ask(
+                        request.scope,
+                        request.question,
+                        cancelled,
+                        model=request.model,
+                        effort=request.effort,
+                        cwd=request.cwd,
+                        use_project_memory=request.use_project_memory,
+                        session_id=request.session_id,
+                        has_references=request.has_references,
+                    )
+            elif request.thread_id:
                 result = self._desktop.read(request.thread_id, cancelled)
             elif request.scope:
                 kwargs = {'project': request.project}
@@ -171,6 +200,8 @@ class AssistantPanel(QWidget):
     evidenceActivated = Signal(object)
     recaptureRequested = Signal()
     shareRequested = Signal(str, object)
+    claudeRequested = Signal(str)
+    claudeDesktopCopyRequested = Signal(str)
 
     def __init__(self, parent: QWidget | None = None, *,
                  project_home: Path | None = None,
@@ -291,9 +322,17 @@ class AssistantPanel(QWidget):
             )
             if project_home is not None and sys.platform == 'win32' else None
         )
+        self._claude = (
+            ClaudeChats(project_home / 'codex-captures')
+            if project_home is not None and sys.platform == 'win32' else None
+        )
         self._shared_lease: CaptureLease | None = None
         self._shared_chat_id = ''
         self._shared_question = ''
+        self._claude_session_id = ''
+        self._claude_history: list[tuple[str, str, str]] = []
+        self._claude_models_loaded = False
+        self._claude_models_source = ''
         self._desktop_request: _DesktopRequest | None = None
         self._desktop_thread: QThread | None = None
         self._desktop_worker: _DesktopWorker | None = None
@@ -304,6 +343,8 @@ class AssistantPanel(QWidget):
                 self._project_id = self._project_file.read_text(encoding='utf-8').strip()
             except (OSError, UnicodeError):
                 self._project_id = ''
+            self._claude_prefs_file = project_home / 'assistant-claude-prefs.json'
+            self._claude_prefs = self._load_claude_prefs()
 
             codex_tab = QWidget()
             codex_layout = QVBoxLayout(codex_tab)
@@ -316,6 +357,25 @@ class AssistantPanel(QWidget):
             ref_card_layout.setContentsMargins(8, 7, 8, 7)
             ref_card_layout.setSpacing(5)
 
+            backend_row = QHBoxLayout()
+            backend_row.setContentsMargins(0, 0, 0, 0)
+            backend_row.setSpacing(6)
+            backend_row.addWidget(QLabel('分析后端'))
+            self.backend_combo = QComboBox()
+            self.backend_combo.setAccessibleName('AI 分析后端')
+            self.backend_combo.addItem('Codex 桌面端', 'codex')
+            self.backend_combo.addItem('Claude (Magpie)', 'claude')
+            saved_backend = self._claude_prefs.get('backend', 'codex')
+            backend_idx = self.backend_combo.findData(saved_backend)
+            self.backend_combo.setCurrentIndex(backend_idx if backend_idx >= 0 else 0)
+            self.backend_combo.currentIndexChanged.connect(self._on_backend_changed)
+            backend_row.addWidget(self.backend_combo, stretch=1)
+            ref_card_layout.addLayout(backend_row)
+
+            self._codex_controls = QWidget()
+            codex_ctrl_layout = QVBoxLayout(self._codex_controls)
+            codex_ctrl_layout.setContentsMargins(0, 0, 0, 0)
+            codex_ctrl_layout.setSpacing(5)
             projects = QHBoxLayout()
             projects.setContentsMargins(0, 0, 0, 0)
             projects.setSpacing(6)
@@ -328,7 +388,75 @@ class AssistantPanel(QWidget):
             self.refresh_projects_btn = QPushButton('刷新项目')
             self.refresh_projects_btn.clicked.connect(self.refresh_codex_projects)
             projects.addWidget(self.refresh_projects_btn)
-            ref_card_layout.addLayout(projects)
+            codex_ctrl_layout.addLayout(projects)
+            ref_card_layout.addWidget(self._codex_controls)
+
+            self._claude_controls = QWidget()
+            claude_ctrl_layout = QVBoxLayout(self._claude_controls)
+            claude_ctrl_layout.setContentsMargins(0, 0, 0, 0)
+            claude_ctrl_layout.setSpacing(5)
+
+            claude_model_row = QHBoxLayout()
+            claude_model_row.setContentsMargins(0, 0, 0, 0)
+            claude_model_row.setSpacing(6)
+            claude_model_row.addWidget(QLabel('Magpie 模型'))
+            self.claude_model_combo = QComboBox()
+            self.claude_model_combo.setAccessibleName('Claude 模型')
+            self.claude_model_combo.setPlaceholderText('点击刷新加载模型')
+            self.claude_model_combo.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+            )
+            self.claude_model_combo.setMinimumContentsLength(14)
+            self.claude_model_combo.currentIndexChanged.connect(self._on_claude_model_changed)
+            claude_model_row.addWidget(self.claude_model_combo, stretch=1)
+            self.claude_refresh_models_btn = QPushButton('刷新')
+            self.claude_refresh_models_btn.clicked.connect(self.refresh_claude_models)
+            claude_model_row.addWidget(self.claude_refresh_models_btn)
+            claude_ctrl_layout.addLayout(claude_model_row)
+
+            claude_cwd_row = QHBoxLayout()
+            claude_cwd_row.setContentsMargins(0, 0, 0, 0)
+            claude_cwd_row.setSpacing(6)
+            claude_cwd_row.addWidget(QLabel('工作目录'))
+            self.claude_cwd_combo = QComboBox()
+            self.claude_cwd_combo.setAccessibleName('Claude 工作目录')
+            self.claude_cwd_combo.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+            )
+            self.claude_cwd_combo.setMinimumContentsLength(12)
+            self._populate_claude_cwds()
+            self.claude_cwd_combo.currentIndexChanged.connect(self._on_claude_cwd_changed)
+            claude_cwd_row.addWidget(self.claude_cwd_combo, stretch=1)
+            self.claude_browse_cwd_btn = QPushButton('选择…')
+            self.claude_browse_cwd_btn.clicked.connect(self._browse_claude_cwd)
+            claude_cwd_row.addWidget(self.claude_browse_cwd_btn)
+            claude_ctrl_layout.addLayout(claude_cwd_row)
+
+            claude_mem_row = QHBoxLayout()
+            claude_mem_row.setContentsMargins(0, 0, 0, 0)
+            claude_mem_row.setSpacing(6)
+            claude_mem_row.addWidget(QLabel('思考强度'))
+            self.claude_effort_combo = QComboBox()
+            self.claude_effort_combo.setAccessibleName('思考强度')
+            self.claude_effort_combo.addItem('默认', '')
+            self.claude_effort_combo.currentIndexChanged.connect(self._on_claude_effort_changed)
+            claude_mem_row.addWidget(self.claude_effort_combo)
+            self.claude_memory_checkbox = QCheckBox('项目记忆 (只读)')
+            self.claude_memory_checkbox.setChecked(
+                bool(self._claude_prefs.get('use_project_memory', True))
+            )
+            self.claude_memory_checkbox.setToolTip(
+                '选择工作目录后以只读方式带入 CLAUDE.md / MEMORY.md 并允许只读 Read/Grep；'
+                '关闭或未选目录时完全纯净隔离。'
+            )
+            self.claude_memory_checkbox.toggled.connect(self._on_claude_memory_toggled)
+            claude_mem_row.addWidget(self.claude_memory_checkbox, stretch=1)
+            self.claude_new_session_btn = QPushButton('新对话')
+            self.claude_new_session_btn.setToolTip('清空本轮 Claude 多轮会话上下文，重新开始')
+            self.claude_new_session_btn.clicked.connect(self._new_claude_session)
+            claude_mem_row.addWidget(self.claude_new_session_btn)
+            claude_ctrl_layout.addLayout(claude_mem_row)
+            ref_card_layout.addWidget(self._claude_controls)
 
             refs = QHBoxLayout()
             refs.setContentsMargins(0, 0, 0, 0)
@@ -369,7 +497,8 @@ class AssistantPanel(QWidget):
             self.question_input.setFixedHeight(60)
             codex_layout.addWidget(self.question_input)
 
-            share_buttons = QHBoxLayout()
+            self._codex_actions = QWidget()
+            share_buttons = QHBoxLayout(self._codex_actions)
             share_buttons.setContentsMargins(0, 0, 0, 0)
             share_buttons.setSpacing(6)
             self.share_btn = QPushButton('在 Codex 中分析')
@@ -390,7 +519,30 @@ class AssistantPanel(QWidget):
                 share_buttons.addWidget(button)
             share_buttons.addStretch(1)
             share_buttons.addWidget(setup_btn)
-            codex_layout.addLayout(share_buttons)
+            codex_layout.addWidget(self._codex_actions)
+
+            self._claude_actions = QWidget()
+            claude_buttons = QHBoxLayout(self._claude_actions)
+            claude_buttons.setContentsMargins(0, 0, 0, 0)
+            claude_buttons.setSpacing(6)
+            self.claude_run_btn = QPushButton('用 Claude 分析')
+            self.claude_run_btn.setObjectName('primaryBtn')
+            self.claude_run_btn.clicked.connect(self._on_claude_run_clicked)
+            self.claude_stop_btn = QPushButton('取消')
+            self.claude_stop_btn.clicked.connect(self._cancel_desktop)
+            self.claude_revoke_btn = QPushButton('撤销取数')
+            self.claude_revoke_btn.setObjectName('dangerBtn')
+            self.claude_revoke_btn.clicked.connect(self._revoke_clicked)
+            self.claude_copy_desktop_btn = QPushButton('复制给桌面版')
+            self.claude_copy_desktop_btn.setToolTip(
+                '开启本机捕获授权并复制提示词，可直接粘贴到 Claude Desktop 窗口'
+            )
+            self.claude_copy_desktop_btn.clicked.connect(self._on_claude_copy_desktop_clicked)
+            for button in (self.claude_run_btn, self.claude_stop_btn, self.claude_revoke_btn):
+                claude_buttons.addWidget(button)
+            claude_buttons.addStretch(1)
+            claude_buttons.addWidget(self.claude_copy_desktop_btn)
+            codex_layout.addWidget(self._claude_actions)
 
             codex_split = QSplitter(Qt.Orientation.Vertical)
             codex_split.setChildrenCollapsible(False)
@@ -399,9 +551,9 @@ class AssistantPanel(QWidget):
             reply_layout = QVBoxLayout(reply_pane)
             reply_layout.setContentsMargins(0, 2, 0, 2)
             reply_layout.setSpacing(4)
-            reply_title = QLabel('Codex 回复')
-            reply_title.setObjectName('sectionTitle')
-            reply_layout.addWidget(reply_title)
+            self._reply_title = QLabel('Codex 回复')
+            self._reply_title.setObjectName('sectionTitle')
+            reply_layout.addWidget(self._reply_title)
             self.codex_reply_box = QTextEdit()
             self.codex_reply_box.setReadOnly(True)
             self.codex_reply_box.setPlaceholderText('在 Codex 中发起分析后，回复会同步显示在此处。')
@@ -412,9 +564,9 @@ class AssistantPanel(QWidget):
             cev_layout = QVBoxLayout(cev_pane)
             cev_layout.setContentsMargins(0, 4, 0, 0)
             cev_layout.setSpacing(4)
-            cev_title = QLabel('Codex 证据（双击定位波形或查看资料）')
-            cev_title.setObjectName('sectionTitle')
-            cev_layout.addWidget(cev_title)
+            self._cev_title = QLabel('证据（双击定位波形或查看资料）')
+            self._cev_title.setObjectName('sectionTitle')
+            cev_layout.addWidget(self._cev_title)
             self.codex_evidence_list = QListWidget()
             self.codex_evidence_list.itemActivated.connect(self._evidence_activated)
             cev_layout.addWidget(self.codex_evidence_list, stretch=1)
@@ -423,7 +575,8 @@ class AssistantPanel(QWidget):
             codex_split.setStretchFactor(1, 2)
             codex_layout.addWidget(codex_split, stretch=1)
 
-            self.mode_tabs.addTab(codex_tab, 'Codex 协同')
+            self.mode_tabs.addTab(codex_tab, 'AI 协同')
+            self._apply_backend_visibility()
             self.reload_reference_catalog()
 
         self.privacy_label = QLabel(self.PRIVACY_NOTE)
@@ -619,7 +772,7 @@ class AssistantPanel(QWidget):
             return
         if self._desktop_worker is None:
             self._desktop_thread = QThread(self)
-            self._desktop_worker = _DesktopWorker(self._desktop)
+            self._desktop_worker = _DesktopWorker(self._desktop, self._claude)
             self._desktop_worker.moveToThread(self._desktop_thread)
             self._desktop_worker.answer_ready.connect(self._desktop_answer)
             self._desktop_worker.failed.connect(self._desktop_failed)
@@ -630,8 +783,320 @@ class AssistantPanel(QWidget):
         self.status_label.setText(status)
         self._desktop_worker.start_request.emit(request)
 
-    def codex_status(self, message: str) -> None:
-        self.status_label.setText(f'Codex：{message}')
+    def active_backend(self) -> str:
+        if self._desktop is None:
+            return 'codex'
+        return self.backend_combo.currentData() or 'codex'
+
+    def _load_claude_prefs(self) -> dict:
+        try:
+            data = json.loads(self._claude_prefs_file.read_text(encoding='utf-8'))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    def _save_claude_prefs(self) -> None:
+        if self._desktop is None:
+            return
+        model_data = self.claude_model_combo.currentData()
+        model_id = model_data.id if isinstance(model_data, ClaudeModel) else self._claude_prefs.get('model', '')
+        effort = self.claude_effort_combo.currentData() if self._claude_models_loaded else self._claude_prefs.get('effort', '')
+        cwd = self.claude_cwd_combo.currentData() or ''
+        recent: list[str] = []
+        for idx in range(self.claude_cwd_combo.count()):
+            val = self.claude_cwd_combo.itemData(idx)
+            if isinstance(val, str) and val and val not in recent:
+                recent.append(val)
+        payload = {
+            'backend': self.active_backend(),
+            'model': model_id,
+            'effort': effort or '',
+            'cwd': cwd,
+            'recent_cwds': recent[:8],
+            'use_project_memory': self.claude_memory_checkbox.isChecked(),
+        }
+        self._claude_prefs = payload
+        try:
+            self._claude_prefs_file.parent.mkdir(parents=True, exist_ok=True)
+            self._claude_prefs_file.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2) + '\n',
+                encoding='utf-8',
+            )
+        except OSError:
+            pass
+
+    def _populate_claude_cwds(self) -> None:
+        combo = self.claude_cwd_combo
+        blocked = combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItem('不指定目录（纯净隔离）', '')
+            saved = str(self._claude_prefs.get('cwd') or '')
+            seen = {''}
+            candidates = list(self._claude_prefs.get('recent_cwds') or ())
+            if saved and saved not in candidates:
+                candidates.insert(0, saved)
+            for raw in candidates:
+                if isinstance(raw, str) and raw and raw not in seen:
+                    seen.add(raw)
+                    p = Path(raw)
+                    combo.addItem(f'{p.name or raw} ({raw})', raw)
+                    combo.setItemData(combo.count() - 1, raw, Qt.ItemDataRole.ToolTipRole)
+            idx = combo.findData(saved)
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            combo.blockSignals(blocked)
+
+    def suggest_claude_cwd(self, path: str) -> None:
+        if self._desktop is None or not path:
+            return
+        resolved = str(Path(path).resolve())
+        if not Path(resolved).is_dir():
+            return
+        combo = self.claude_cwd_combo
+        if combo.findData(resolved) < 0:
+            p = Path(resolved)
+            combo.addItem(f'{p.name or resolved} ({resolved})', resolved)
+            combo.setItemData(combo.count() - 1, resolved, Qt.ItemDataRole.ToolTipRole)
+
+    def _apply_backend_visibility(self) -> None:
+        if self._desktop is None:
+            return
+        is_claude = self.active_backend() == 'claude'
+        self._codex_controls.setVisible(not is_claude)
+        self._codex_actions.setVisible(not is_claude)
+        self._claude_controls.setVisible(is_claude)
+        self._claude_actions.setVisible(is_claude)
+        self._reply_title.setText('Claude 回复' if is_claude else 'Codex 回复')
+        self.codex_reply_box.setPlaceholderText(
+            '用 Claude 分析后，回复会显示在此处并支持继续追问。'
+            if is_claude else '在 Codex 中发起分析后，回复会同步显示在此处。'
+        )
+
+    def _on_backend_changed(self) -> None:
+        self.revoke_shared()
+        self._apply_backend_visibility()
+        self._save_claude_prefs()
+        self._update_desktop_buttons()
+        if self.active_backend() == 'claude' and not self._claude_models_loaded:
+            self.refresh_claude_models()
+
+    def refresh_claude_models(self) -> None:
+        if self._desktop is not None and self._claude is not None:
+            self._start_desktop(
+                _DesktopRequest(threading.Event(), backend='claude', claude_op='models'),
+                '正在读取 Claude / Magpie 模型…',
+            )
+
+    def _fill_claude_models(self, models: list[ClaudeModel], source_label: str) -> None:
+        self._claude_models_loaded = True
+        self._claude_models_source = source_label
+        combo = self.claude_model_combo
+        wanted_model = str(self._claude_prefs.get('model') or '')
+        blocked = combo.blockSignals(True)
+        try:
+            combo.clear()
+            if not models:
+                combo.addItem('默认模型（未检测到 Magpie 列表）', ClaudeModel('', '默认模型'))
+            else:
+                for item in models:
+                    label = item.display_name or item.id
+                    combo.addItem(label, item)
+                    combo.setItemData(combo.count() - 1, item.id, Qt.ItemDataRole.ToolTipRole)
+            selected = 0
+            for idx in range(combo.count()):
+                data = combo.itemData(idx)
+                if isinstance(data, ClaudeModel) and data.id == wanted_model:
+                    selected = idx
+                    break
+            combo.setCurrentIndex(selected)
+        finally:
+            combo.blockSignals(blocked)
+        self._populate_claude_efforts()
+        self._save_claude_prefs()
+        self._update_desktop_buttons()
+
+    def _populate_claude_efforts(self) -> None:
+        combo = self.claude_effort_combo
+        model = self.claude_model_combo.currentData()
+        levels = model.reasoning_levels if isinstance(model, ClaudeModel) else ()
+        wanted = str(self._claude_prefs.get('effort') or '')
+        blocked = combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItem('默认', '')
+            for level in levels:
+                combo.addItem(level, level)
+            idx = combo.findData(wanted)
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            combo.blockSignals(blocked)
+
+    def _on_claude_model_changed(self) -> None:
+        self._populate_claude_efforts()
+        self._save_claude_prefs()
+
+    def _on_claude_effort_changed(self) -> None:
+        self._save_claude_prefs()
+
+    def _on_claude_cwd_changed(self) -> None:
+        self.revoke_shared()
+        self._save_claude_prefs()
+
+    def _on_claude_memory_toggled(self) -> None:
+        self.revoke_shared()
+        self._save_claude_prefs()
+
+    def _browse_claude_cwd(self) -> None:
+        current = self.claude_cwd_combo.currentData() or ''
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            '选择 Claude 只读工作目录',
+            current,
+            options=QFileDialog.Option.DontUseNativeDialog,
+        )
+        if not chosen:
+            return
+        resolved = str(Path(chosen).resolve())
+        idx = self.claude_cwd_combo.findData(resolved)
+        if idx < 0:
+            p = Path(resolved)
+            self.claude_cwd_combo.insertItem(1, f'{p.name or resolved} ({resolved})', resolved)
+            self.claude_cwd_combo.setItemData(1, resolved, Qt.ItemDataRole.ToolTipRole)
+            idx = 1
+        self.claude_cwd_combo.setCurrentIndex(idx)
+
+    def _new_claude_session(self) -> None:
+        self.revoke_shared()
+        if self._desktop is not None:
+            self.codex_reply_box.clear()
+        self.codex_status('已开启新的 Claude 对话。')
+
+    def _on_claude_run_clicked(self) -> None:
+        if self._desktop_request is not None or self._shutting_down:
+            return
+        context = self._context
+        question = self.question_input.toPlainText().strip()
+        if context is None or not context.keys:
+            self.codex_status('请先捕获信号和时间范围。')
+            return
+        if not question or len(question) > MAX_QUESTION:
+            self.codex_status(f'请输入 1 至 {MAX_QUESTION} 字的分析问题。')
+            return
+        if self._shared_lease is not None and self._claude_session_id:
+            self.claudeRequested.emit(question)
+            return
+        bound = self.resolve_bound_project(self._last_store, self._last_measurement_path)
+        model = self.claude_model_combo.currentData()
+        model_name = (model.display_name or model.id) if isinstance(model, ClaudeModel) and model.id else '默认模型'
+        effort = self.claude_effort_combo.currentData() or '默认'
+        cwd = self.claude_cwd_combo.currentData() or ''
+        memory_on = bool(cwd) and self.claude_memory_checkbox.isChecked()
+        prompt = QMessageBox(self)
+        prompt.setWindowTitle('共享到 Claude (Magpie)')
+        prompt.setTextFormat(Qt.TextFormat.PlainText)
+        prompt.setText(
+            '允许 Claude（只读模式）通过本机捕获 MCP 读取当前范围内的信号、单位与样本，'
+            '并使用所选 Magpie 模型推理。\n撤销取数或切换测量会立即失效并开启新会话。'
+        )
+        details = [f'模型：{model_name}（推理深度：{effort}）']
+        if cwd:
+            details.append(f'工作目录：{cwd}（{"加载只读项目记忆 CLAUDE.md/MEMORY" if memory_on else "不加载项目记忆，纯净隔离"}）')
+        else:
+            details.append('工作目录：无（纯净隔离，不加载历史项目记忆）')
+        if bound is not None:
+            kinds = sorted({r.kind for r in (*bound.release_references, *bound.project_references)})
+            details.append(f'项目参考资料：{bound.name} · {bound.version_label}（{"/".join(kinds) or "无"}）')
+        details.append('')
+        details.append(self.context_label.text())
+        prompt.setInformativeText('\n'.join(details))
+        prompt.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
+        prompt.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        prompt.button(QMessageBox.StandardButton.Yes).setText('授权并分析')
+        if (prompt.exec() == QMessageBox.StandardButton.Yes and context is self._context
+                and bound == self.resolve_bound_project(self._last_store, self._last_measurement_path)
+                and not self._shutting_down and self._desktop_request is None):
+            self.claudeRequested.emit(question)
+
+    def _on_claude_copy_desktop_clicked(self) -> None:
+        if self._desktop_request is not None or self._shutting_down:
+            return
+        context = self._context
+        question = self.question_input.toPlainText().strip()
+        if context is None or not context.keys:
+            self.codex_status('请先捕获信号和时间范围。')
+            return
+        if not question or len(question) > MAX_QUESTION:
+            self.codex_status(f'请输入 1 至 {MAX_QUESTION} 字的分析问题。')
+            return
+        self.claudeDesktopCopyRequested.emit(question)
+
+    def begin_claude(self, snapshot, question: str, *,
+                     bound_project: BoundProject | None = None) -> None:
+        if (self._desktop is None or self._claude is None
+                or self._desktop_request is not None or self._shutting_down):
+            return
+        if self._shared_lease is not None and not self._claude_session_id:
+            self.revoke_shared()
+        if self._shared_lease is None:
+            try:
+                self._shared_lease = CaptureLease(
+                    AnalysisTools(snapshot, bound_project),
+                    self._claude.directory,
+                )
+            except OSError:
+                self.codex_status('无法开启本机捕获工具。')
+                return
+        model = self.claude_model_combo.currentData()
+        model_id = model.id if isinstance(model, ClaudeModel) else ''
+        effort = self.claude_effort_combo.currentData() or ''
+        cwd_raw = self.claude_cwd_combo.currentData() or ''
+        cwd = Path(cwd_raw) if cwd_raw else None
+        self._start_desktop(
+            _DesktopRequest(
+                threading.Event(),
+                question=question,
+                scope=self._shared_lease.scope,
+                has_references=bound_project is not None,
+                backend='claude',
+                claude_op='ask',
+                model=model_id,
+                effort=effort,
+                cwd=cwd,
+                use_project_memory=self.claude_memory_checkbox.isChecked(),
+                session_id=self._claude_session_id,
+            ),
+            f'Claude 正在分析（{model.display_name if isinstance(model, ClaudeModel) and model.id else "默认模型"}）…',
+        )
+
+    def begin_claude_desktop_copy(self, snapshot, question: str, *,
+                                  bound_project: BoundProject | None = None) -> None:
+        if (self._desktop is None or self._claude is None
+                or self._desktop_request is not None or self._shutting_down):
+            return
+        if self._shared_lease is not None:
+            self.revoke_shared()
+        try:
+            self._shared_lease = CaptureLease(
+                AnalysisTools(snapshot, bound_project),
+                self._claude.directory,
+            )
+        except OSError:
+            self.codex_status('无法开启本机捕获工具。')
+            return
+        prompt_text = self._claude.build_desktop_prompt(
+            self._shared_lease.scope,
+            question,
+            has_references=bound_project is not None,
+        )
+        QApplication.clipboard().setText(prompt_text)
+        self._update_desktop_buttons()
+        self.codex_status('已开启本次取数并复制提示词；可在 Claude Desktop 窗口粘贴提问。')
+
+    def codex_status(self, message: str, *, backend: str = '') -> None:
+        target = backend or self.active_backend()
+        prefix = 'Claude' if target == 'claude' else 'Codex'
+        self.status_label.setText(f'{prefix}：{message}')
 
     def reload_reference_catalog(self) -> None:
         if self._desktop is None or self._ref_home is None:
@@ -733,8 +1198,17 @@ class AssistantPanel(QWidget):
             return
         busy = self._desktop_request is not None
         idle = not busy and not self._shutting_down
+        is_claude = self.active_backend() == 'claude'
+        self.backend_combo.setEnabled(idle)
         self.codex_project_combo.setEnabled(idle)
         self.refresh_projects_btn.setEnabled(idle)
+        self.claude_model_combo.setEnabled(idle)
+        self.claude_effort_combo.setEnabled(idle and self.claude_effort_combo.count() > 0)
+        self.claude_refresh_models_btn.setEnabled(idle)
+        self.claude_cwd_combo.setEnabled(idle)
+        self.claude_browse_cwd_btn.setEnabled(idle)
+        self.claude_memory_checkbox.setEnabled(idle and bool(self.claude_cwd_combo.currentData()))
+        self.claude_new_session_btn.setEnabled(idle and (bool(self._claude_session_id) or bool(self._claude_history)))
         self.ref_project_combo.setEnabled(idle)
         self.ref_version_combo.setEnabled(idle and self.ref_project_combo.currentData() is not None)
         self.ref_reload_btn.setEnabled(idle)
@@ -746,8 +1220,18 @@ class AssistantPanel(QWidget):
         self.read_chat_btn.setEnabled(idle)
         self.revoke_btn.setVisible(self._shared_lease is not None and not busy)
         self.cancel_codex_btn.setVisible(busy and not self._shutting_down)
-        self.privacy_label.setText('Codex 可读取本次授权的信号和时间范围。'
-                                   if self._shared_lease is not None else self.PRIVACY_NOTE)
+        self.claude_run_btn.setEnabled(idle)
+        self.claude_run_btn.setText('继续 Claude 追问' if (self._shared_lease is not None and self._claude_session_id) else '用 Claude 分析')
+        self.claude_stop_btn.setVisible(busy and not self._shutting_down)
+        self.claude_revoke_btn.setVisible(self._shared_lease is not None and not busy)
+        self.claude_copy_desktop_btn.setEnabled(idle)
+        if self._shared_lease is not None:
+            self.privacy_label.setText(
+                'Claude 可读取本次授权的信号和时间范围。'
+                if is_claude else 'Codex 可读取本次授权的信号和时间范围。'
+            )
+        else:
+            self.privacy_label.setText(self.PRIVACY_NOTE)
 
     def _copy_share_setup(self) -> None:
         QApplication.clipboard().setText(self._desktop.setup_command())
@@ -838,6 +1322,8 @@ class AssistantPanel(QWidget):
             lease.close()
         self._shared_chat_id = ''
         self._shared_question = ''
+        self._claude_session_id = ''
+        self._claude_history.clear()
         request = self._desktop_request
         if request is not None and (request.scope or request.thread_id):
             request.cancel.set()
@@ -864,8 +1350,49 @@ class AssistantPanel(QWidget):
         self._update_desktop_buttons()
         return not request.cancel.is_set() and not self._shutting_down
 
+    def _render_evidence_items(self, evidence) -> None:
+        self.codex_evidence_list.clear()
+        for ev in evidence:
+            if isinstance(ev, Evidence):
+                name = ev.key.rsplit('::', 1)[-1]
+                item = QListWidgetItem(
+                    f'[{ev.evidence_id}] {name} · {_fmt(ev.t0)}–{_fmt(ev.t1)} s · {ev.text}')
+                item.setData(Qt.ItemDataRole.UserRole, ev)
+                self.codex_evidence_list.addItem(item)
+            elif isinstance(ev, ReferenceEvidence):
+                item = QListWidgetItem(f'[{ev.evidence_id}] {ev.citation}')
+                item.setToolTip(f'{ev.local_locator}\n\n{ev.excerpt}')
+                item.setData(Qt.ItemDataRole.UserRole, ev)
+                self.codex_evidence_list.addItem(item)
+
     def _desktop_answer(self, request: _DesktopRequest, answer) -> None:
         if not self._finish_desktop(request):
+            return
+        if request.backend == 'claude':
+            if request.claude_op == 'models':
+                models, source_label = answer
+                self._fill_claude_models(models, source_label)
+                self.status_label.setText(
+                    f'Claude：{source_label}，已加载 {len(models)} 个模型。'
+                    if models else 'Claude：未从网关获取到模型，将使用默认模型。'
+                )
+            elif isinstance(answer, ClaudeReply):
+                self._claude_session_id = answer.session_id
+                self._claude_history.append((request.question, answer.answer, answer.model))
+                reply_text = '\n\n'.join(
+                    f'【你】\n{q}\n\n【Claude · {m or "默认"}】\n{a or "（无文本回复）"}'
+                    for q, a, m in self._claude_history
+                )
+                self.findings_box.setPlainText(reply_text)
+                if self._desktop is not None:
+                    self.codex_reply_box.setPlainText(reply_text)
+                evidence = (self._shared_lease.evidence(answer.evidence_ids)
+                            if self._shared_lease else ())
+                self._render_evidence_items(evidence)
+                self._update_desktop_buttons()
+                self.status_label.setText(
+                    f'Claude：{answer.model or "完成"}（{len(evidence)} 条可定位证据）'
+                )
             return
         if request.thread_id:
             transcript, ids = answer
@@ -877,20 +1404,8 @@ class AssistantPanel(QWidget):
             self.findings_box.setPlainText(reply_text)
             if self._desktop is not None:
                 self.codex_reply_box.setPlainText(reply_text)
-            self.codex_evidence_list.clear()
-            for ev in evidence:
-                if isinstance(ev, Evidence):
-                    name = ev.key.rsplit('::', 1)[-1]
-                    item = QListWidgetItem(
-                        f'[{ev.evidence_id}] {name} · {_fmt(ev.t0)}–{_fmt(ev.t1)} s · {ev.text}')
-                    item.setData(Qt.ItemDataRole.UserRole, ev)
-                    self.codex_evidence_list.addItem(item)
-                elif isinstance(ev, ReferenceEvidence):
-                    item = QListWidgetItem(f'[{ev.evidence_id}] {ev.citation}')
-                    item.setToolTip(f'{ev.local_locator}\n\n{ev.excerpt}')
-                    item.setData(Qt.ItemDataRole.UserRole, ev)
-                    self.codex_evidence_list.addItem(item)
-            self.codex_status('已刷新 Codex 聊天。')
+            self._render_evidence_items(evidence)
+            self.codex_status('已刷新 Codex 聊天。', backend='codex')
         elif request.scope:
             self._shared_chat_id = answer
             self._shared_question = request.question
@@ -901,7 +1416,10 @@ class AssistantPanel(QWidget):
             QTimer.singleShot(0, self._read_shared_chat)
         else:
             self._fill_codex_projects(answer)
-            self.codex_status('项目列表已刷新。')
+            if self.active_backend() == 'claude' and not self._claude_models_loaded:
+                self.refresh_claude_models()
+            else:
+                self.codex_status('项目列表已刷新。', backend='codex')
 
     def _desktop_failed(self, request: _DesktopRequest, message: str) -> None:
         if request is not self._desktop_request:
@@ -911,9 +1429,14 @@ class AssistantPanel(QWidget):
             self.revoke_shared()
         if not self._shutting_down:
             if finished:
-                self.codex_status(message)
-            elif self.status_label.text() == 'Codex：正在取消…':
-                self.codex_status('已取消。')
+                prefix = 'Claude' if request.backend == 'claude' else 'Codex'
+                self.status_label.setText(f'{prefix}：{message}')
+            elif self.status_label.text().endswith('正在取消…'):
+                prefix = 'Claude' if request.backend == 'claude' else 'Codex'
+                self.status_label.setText(f'{prefix}：已取消。')
+            if (request.backend == 'codex' and not request.scope and not request.thread_id
+                    and self.active_backend() == 'claude' and not self._claude_models_loaded):
+                self.refresh_claude_models()
 
     def invalidate_context(self, reason: str) -> None:
         """Retire the old measurement, scope and all its results."""

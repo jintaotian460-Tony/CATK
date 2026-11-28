@@ -652,6 +652,9 @@ class MainWindow(QMainWindow):
         self.assistant_panel.evidenceActivated.connect(
             self._assistant_locate_evidence)
         self.assistant_panel.shareRequested.connect(self._assistant_share)
+        self.assistant_panel.claudeRequested.connect(self._assistant_claude_ask)
+        self.assistant_panel.claudeDesktopCopyRequested.connect(
+            self._assistant_claude_desktop_copy)
         # First show of a session starts from what is on screen right now.
         self.assistant_dock.visibilityChanged.connect(self._assistant_first_show)
 
@@ -3081,7 +3084,11 @@ class MainWindow(QMainWindow):
 
     def _assistant_first_show(self, visible: bool) -> None:
         if visible and not self._closing:
-            self.assistant_panel.refresh_codex_projects()
+            self.assistant_panel.suggest_claude_cwd(self.log_explorer.root_path)
+            if self.assistant_panel.active_backend() == 'claude':
+                self.assistant_panel.refresh_claude_models()
+            else:
+                self.assistant_panel.refresh_codex_projects()
             self.assistant_panel.reload_reference_catalog()
             self.assistant_panel.update_reference_preview(
                 self.store, self.measurement_path or '')
@@ -3136,19 +3143,19 @@ class MainWindow(QMainWindow):
             (evidence.t0 + evidence.t1) / 2.0, half,
             data_min=dmin, data_max=dmax)
 
-    def _assistant_share(self, question: str, project) -> None:
+    def _freeze_assistant_snapshot(self):
         """Freeze only the currently approved signal and time scope."""
         from core.assistant_analysis import capture_snapshot, measurement_source_id
         panel = self.assistant_panel
         store = self.store
         if store is None:
             panel.codex_status('当前没有已解码的测量数据。')
-            return
+            return None
         context = panel.context()
         if (context is None or not context.keys
                 or context.source_id != measurement_source_id(store)):
             panel.invalidate_context('采集范围不可用')
-            return
+            return None
 
         def resolver(key):
             try:
@@ -3158,7 +3165,28 @@ class MainWindow(QMainWindow):
 
         bound_project = panel.resolve_bound_project(store, self.measurement_path or '')
         snapshot = capture_snapshot(store, context, resolver=resolver)
-        panel.begin_shared(snapshot, question, project, bound_project=bound_project)
+        return snapshot, bound_project
+
+    def _assistant_share(self, question: str, project) -> None:
+        frozen = self._freeze_assistant_snapshot()
+        if frozen is None:
+            return
+        snapshot, bound_project = frozen
+        self.assistant_panel.begin_shared(snapshot, question, project, bound_project=bound_project)
+
+    def _assistant_claude_ask(self, question: str) -> None:
+        frozen = self._freeze_assistant_snapshot()
+        if frozen is None:
+            return
+        snapshot, bound_project = frozen
+        self.assistant_panel.begin_claude(snapshot, question, bound_project=bound_project)
+
+    def _assistant_claude_desktop_copy(self, question: str) -> None:
+        frozen = self._freeze_assistant_snapshot()
+        if frozen is None:
+            return
+        snapshot, bound_project = frozen
+        self.assistant_panel.begin_claude_desktop_copy(snapshot, question, bound_project=bound_project)
 
     # Export formats, in the order shown in the picker. Add a new format by
     # appending one (label, file_filter, default_ext, handler) entry — the
