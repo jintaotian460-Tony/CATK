@@ -6,7 +6,7 @@ from cantools.database.can import Message, Signal
 import numpy as np
 import pytest
 
-from core.cloud_blf import convert_csv, read_metadata, sha256
+from core.cloud_blf import columns, convert_csv, is_cloud_csv, read_metadata, sha256
 from core.blf_reader import BLFReaderService
 from core.bus_types import BusType
 
@@ -222,3 +222,81 @@ def test_cloud_cache_directory_prefers_catk_data_dir_and_custom_packed_keyword(t
         assert np.isnan(store.get_series('CH1::decoded::AcrossChunks').values[0])
     finally:
         store.close()
+
+
+def test_english_compact_cloud_csv_detected_and_converted_with_chinese_default_time_column(tmp_path, monkeypatch):
+    monkeypatch.setenv('OSVANTA_DATA_DIR', str(tmp_path / 'cache'))
+    raw = tmp_path / 'raw_matrix.dbc'
+    decoded = database(
+        tmp_path,
+        'BO_TestMsg1',
+        [Signal('InFirst', 0, 8), Signal('InSecond', 64, 8)],
+        frame_id=0x670,
+    )
+    ext_db = cantools.database.Database(
+        messages=[
+            Message(0x670, 'BO_TestMsg1', 16, [Signal('Climate1TestData1', 0, 64), Signal('Climate1TestData2', 64, 64)], strict=False),
+            Message(0x2B0, 'VDC_Config', 8, [Signal('VDC_PowerMode', 0, 4)], strict=False),
+            Message(0x18FEF100, 'Cruise', 8, [Signal('ExtSig', 0, 8)], is_extended_frame=True, strict=False),
+        ],
+        strict=False,
+    )
+    raw.write_text(ext_db.as_dbc_string(), encoding='utf-8')
+
+    csv_path = tmp_path / 'english_cloud.csv'
+    with csv_path.open('w', encoding='utf-8-sig', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            '\tCollection Time\t',
+            'Arrive Time',
+            'Data Type',
+            '\tEngineSpeed(0944)/200ms\t',
+            '\tVDC_PowerMode(2B010)/500ms\t',
+            '\tClimate1TestData1(67010)/1000ms\t',
+            '\tClimate1TestData2(67010)/1000ms\t',
+            '\tExtSig(18FEF10010)/1000ms\t',
+        ])
+        writer.writerow(['\t2026/11/29 21:21:05.438\t', '\t2026/11/30 02:20:12.312\t', '0', '515.00', '2', '15', '7', '9'])
+        writer.writerow(['\t2026/11/29 21:21:06.438\t', '\t2026/11/30 02:20:12.312\t', '0', '', '', '18', '', ''])
+
+    assert is_cloud_csv(csv_path) is True
+    _, _, groups = columns(csv_path)
+    assert set(groups) == {('4', 0x094), ('10', 0x2B0), ('10', 0x670), ('10', 0x18FEF100)}
+
+    config = settings(raw, '10', 'CAN', 1)
+    config['time_column'] = '采集时间'
+    config['telemetry_database'] = str(decoded)
+    output = convert_csv(csv_path, config)
+    manifest, _ = read_metadata(output)
+    assert manifest['unmatched'] == [{'network': '4', 'frame_id': 0x094, 'signals': ['EngineSpeed']}]
+
+    store = load(output)
+    try:
+        assert store.get_series('CH1::BO_TestMsg1::InFirst').values.tolist() == [15.0, 18.0]
+        assert store.get_series('CH1::BO_TestMsg1::InSecond').values[0] == 7.0
+        assert np.isnan(store.get_series('CH1::BO_TestMsg1::InSecond').values[1])
+        assert store.get_series('CH1::VDC_Config::VDC_PowerMode').values[0] == 2.0
+        assert store.get_series('CH1::Cruise::ExtSig').values[0] == 9.0
+    finally:
+        store.close()
+
+
+def test_non_cloud_and_out_of_range_tags_and_custom_time_column_rejected(tmp_path):
+    bad_tags = tmp_path / 'non_cloud.csv'
+    with bad_tags.open('w', encoding='utf-8-sig', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(['Collection Time', 'Speed(km/h)/1000ms', 'OutOfRange(FFF10)/1000ms', 'TooShort(12)/1000ms'])
+        writer.writerow(['2026/11/29 21:21:05.438', '10', '1', '2'])
+    assert is_cloud_csv(bad_tags) is False
+
+    dbc = database(tmp_path)
+    good_csv = tmp_path / 'english_custom_time.csv'
+    with good_csv.open('w', encoding='utf-8-sig', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(['Collection Time', 'Position(00728)/1000ms', 'Reset(00728)/1000ms'])
+        writer.writerow(['2026/11/29 21:21:05.438', '10', '1'])
+
+    config = settings(dbc, '28', 'LIN', 2)
+    config['time_column'] = 'CustomTime'
+    with pytest.raises(ValueError, match='Missing timestamp column: CustomTime'):
+        convert_csv(good_csv, config, tmp_path / 'out.blf')

@@ -155,11 +155,17 @@ class ListWidthGrip(EdgeTab):
         self.panel = panel
         self.preferred_width = observation_style.LIST_WIDTH
         self._start_width = self.preferred_width
-        self.setToolTip('左右拖动，调整信号列表宽度')
+        self.setToolTip('左右拖动调整信号列表宽度；双击自动适配最长信号名')
         self.setAccessibleName('调整信号列表宽度')
         self.dragStarted.connect(self._begin_resize)
         self.dragged.connect(self._resize_list)
+        self.doubleClicked.connect(self.auto_fit)
         self.hide()
+
+    def _divider_color(self, active: bool) -> QColor:
+        if active:
+            return super()._divider_color(active)
+        return QColor('#94a3b8')
 
     def column_width(self, width=None):
         available = self.parentWidget().width()
@@ -173,6 +179,23 @@ class ListWidthGrip(EdgeTab):
     def _resize_list(self, delta):
         self.preferred_width = self.column_width(self._start_width + round(delta))
         arrange(self.panel)
+        refresh_values(self.panel)
+
+    def auto_fit(self):
+        cursors = ((1, self.panel._cursor1_enabled), (2, self.panel._cursor2_enabled))
+        needed = {column: _CURSOR_COLUMN_FLOOR for column, enabled in cursors if enabled}
+        name_width = 0
+        for _widget, tree in self.panel._window_widgets.values():
+            fm = tree.fontMetrics()
+            for item in tree.rows.values():
+                name_width = max(name_width, fm.horizontalAdvance(item.text(0)))
+                for column in needed:
+                    needed[column] = max(needed[column], fm.horizontalAdvance(item.text(column)) + 16)
+        signal_width = (name_width + 64) if name_width else _SIGNAL_NAME_FLOOR
+        target = max(self.MIN_WIDTH, signal_width + sum(needed.values()) + 8)
+        self.preferred_width = self.column_width(target)
+        arrange(self.panel)
+        refresh_values(self.panel)
 
 
 class WindowSignals(QTreeWidget):
@@ -695,7 +718,7 @@ def arrange(panel):
 #: enums, MDF text) widen them so the whole value reads in the list; the
 #: signal-name column keeps this floor before a cursor column may grow more.
 _CURSOR_COLUMN_FLOOR = 82
-_SIGNAL_NAME_FLOOR = 140
+_SIGNAL_NAME_FLOOR = 240
 
 
 def refresh_values(panel):

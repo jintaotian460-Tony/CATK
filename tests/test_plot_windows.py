@@ -766,3 +766,55 @@ def test_cursor_columns_stop_at_the_signal_name_floor_and_shrink_back(windows, q
     number = max(plot_windows._CURSOR_COLUMN_FLOOR,
                  tree.fontMetrics().horizontalAdvance('50.000') + 16)
     assert tree.columnWidth(1) == number
+
+
+def test_long_enum_keeps_e702_signal_names_readable(windows, qapp):
+    panel = windows
+    cnt = series('SIN_D_Cnt5_setSystemFunc_GlobalACSysPara')
+    hmi = series('HMI_HMISts_FL')
+    seat = _label_series('SIN_SeatOccupySt_FL', ['BO_SeatOccupySt_enum_NotOccupied'] * 11)
+    panel.add_series(cnt.key, cnt)
+    panel.new_window()
+    panel.add_series(hmi.key, hmi)
+    panel.new_window()
+    panel.add_series(seat.key, seat)
+    panel.set_cursor1_enabled(True)
+    panel.move_cursor1(5)
+    settle(qapp)
+    trees = [tree for _widget, tree in panel._window_widgets.values()]
+    assert all(tree.columnWidth(0) >= plot_windows._SIGNAL_NAME_FLOOR for tree in trees)
+    fm = trees[0].fontMetrics()
+    assert trees[1].columnWidth(0) >= fm.horizontalAdvance('HMI_HMISts_FL') + 56
+    assert trees[2].columnWidth(0) >= plot_windows._SIGNAL_NAME_FLOOR
+
+
+def test_list_divider_double_click_autofits_long_signal_name_and_drag_rebalances(windows, qapp):
+    from gui import observation_style
+    from tests.test_edge_tab import drag
+
+    panel = windows
+    long_name = 'SIN_D_Cnt5_setSystemFunc_GlobalACSysPara'
+    cnt = series(long_name)
+    seat = _label_series('SIN_SeatOccupySt_FL', ['BO_SeatOccupySt_enum_NotOccupied'] * 11)
+    panel.add_series(cnt.key, cnt)
+    panel.new_window()
+    panel.add_series(seat.key, seat)
+    panel.set_cursor1_enabled(True)
+    panel.move_cursor1(5)
+    settle(qapp)
+
+    grip = panel.window_list_grip
+    assert grip._divider_color(False).name() != '#f6f7f9'
+
+    grip.doubleClicked.emit()
+    settle(qapp)
+    assert grip.preferred_width > observation_style.LIST_WIDTH
+    trees = [tree for _widget, tree in panel._window_widgets.values()]
+    assert trees[0].columnWidth(0) >= trees[0].fontMetrics().horizontalAdvance(long_name) + 56
+
+    before_c1 = trees[0].columnWidth(1)
+    drag(grip, dx=-180)
+    settle(qapp)
+    assert grip.preferred_width <= grip.parentWidget().width() - grip.MIN_PLOT_WIDTH
+    assert trees[0].columnWidth(1) <= before_c1
+    assert trees[0].columnWidth(0) + trees[0].columnWidth(1) <= trees[0].width()

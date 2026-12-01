@@ -13,7 +13,7 @@
 
 ## Why CATK
 
-CATK builds on the upstream `BLF / ASC / TRC / MDF4 / CSV` decoding & plotting core and adds three engineering workflows built for real vehicle calibration and cloud-telemetry triage:
+CATK builds on the upstream `BLF / ASC / TRC / MDF4 / CSV` decoding & plotting core and adds two engineering workflows built for real vehicle calibration and cloud-telemetry triage:
 
 1. **Compact Multi-Window Offline Observation** ([reference](docs/offline-observation.md))
    - CANape-style compact multi-window graphs with per-window light signal legends (`信号 / C1 / C2` column header on the top window only), unit-only Y axes (`共轴` or `独立轴` per window), linked dual cursors, and a shared draggable bottom time ruler (wheel zoom down to 10 ms and finer intervals).
@@ -24,21 +24,6 @@ CATK builds on the upstream `BLF / ASC / TRC / MDF4 / CSV` decoding & plotting c
    - **Cloud Telemetry BLF Reconstruction** (`File ▸ Save playback BLF…`): converts cloud-exported physical CSVs into single-file BLF logs carrying standard CAN/CAN-FD/LIN frame objects alongside `GLOBAL_MARKER` sparse/missing-observation records and SHA-256 locked DBC contracts — reopening needs no sidecar CSV or external DBC.
    - **Per-signal Freshness (`Stale after`) & Clock Modes**: explicitly switches display between `BLF UTC → local` and `Cloud local wall time` (preventing double timezone shifts on cloud-converted BLFs), while shading stale intervals and reporting `Stale` / `No data` instead of silently holding outdated samples.
    - **Log Explorer**: project-rooted folder browser with background copy/paste/ZIP compress/extract (ZipSlip-safe) and Recycle Bin delete, plus floating **Signals** window.
-
-3. **Bounded Local & Agentic Analysis Assistant (with `ProjectAgent` Traceability)**
-   - **Local Deterministic Analyzer**: computes stats, largest single-step jumps, constant intervals, and sampling-interval anomalies on the selected signal/cursor window off the GUI thread, emitting clickable evidence rows that jump the plot directly to the event.
-   - **Revocable Named-Pipe Capture MCP & Project Reference Lookup**: shares only a frozen read-only `AnalysisSnapshot` over an authenticated local Windows pipe (`CaptureLease`, 32-byte `authkey`, revocable at any time via `撤销取数`), optionally bound to a version-scoped **ProjectAgent** (`assistant-project-agents.json`) that matches the logged software version signal and exposes C/A2L/DBC/requirement search via `osvanta_lookup_reference`. Only locally issued `ev-*` / `src-*` IDs can become navigable links back to waveforms or source excerpts.
-
-```mermaid
-flowchart LR
-    UI["MainWindow / Plot (Selected Signals + Time Range)"] -->|"Capture Snapshot"| SNAP["Frozen AnalysisSnapshot (Read-Only Copy)"]
-    PA["ProjectAgent (Version Signal + C/A2L/DBC/Req SHA-256)"] -->|"Version-Scoped Bind"| TOOLS
-    SNAP --> TOOLS["AnalysisTools (Local Deterministic Metrics + Bounds Check)"]
-    TOOLS --> LEASE["CaptureLease (AF_PIPE + 32B authkey, Revocable)"]
-    LEASE <-->|"stdio JSON-RPC"| MCP["OsvantaCaptureMCP.exe"]
-    MCP <-->|"Tool Calls + Evidence IDs"| AI["Assistant / Codex Desktop"]
-    AI -->|"Verified ev-* / src-* IDs"| UI
-```
 
 ---
 
@@ -100,8 +85,7 @@ The portable build and CI release build target Python 3.12 on Windows.
 3. Select **Decode** (`F9`).
 4. Double-click, drag, press `Space`, or use the context menu to plot signals into the active window.
 5. Drag the bottom time ruler to pan, scroll to zoom down to 10 ms or finer, and click / Shift+click for Cursor 1 / Cursor 2 readouts.
-6. Open **Assistant** to run local deterministic signal checks or bind a `ProjectAgent` catalog (`assistant-project-agents.json`) for version-scoped C/A2L/DBC/requirement lookup with Codex Desktop.
-7. Use **File ▸ Save configuration** (`Ctrl+S`), **File ▸ Save project**, **分析模板**, or **File ▸ Export plotted signals** (`Ctrl+E`).
+6. Use **File ▸ Save configuration** (`Ctrl+S`), **File ▸ Save project**, **分析模板**, or **File ▸ Export plotted signals** (`Ctrl+E`).
 
 ---
 
@@ -153,11 +137,9 @@ Output is written to `dist\BusLogAnalyzer\`. Runtime dependencies are maintained
 ```text
 app.py                         Application entry point and version
 core/readers/                  BLF, ASC, TRC, MDF/MF4, and CSV readers
-core/                          Decode, signal store, cloud BLF, project config, templates,
-                               analysis snapshot/tools, ProjectAgent, CaptureLease, RPC transport
-gui/                           Main window, multi-window plots, Log Explorer, Assistant dock,
+core/                          Decode, signal store, cloud BLF, project config, templates
+gui/                           Main window, multi-window plots, Log Explorer,
                                Database Manager, CAN Trace, Project settings
-tools/osvanta_capture_mcp.py   Stdio MCP bridge to revocable CaptureLease pipes
 docs/                          Offline observation reference and architecture notes
 guide/, mkdocs.yml             User guide source
 resources/                     Application icon and splash assets

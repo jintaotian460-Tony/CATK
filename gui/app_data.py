@@ -65,9 +65,6 @@ _LEGACY_SEED_FILES = (
     'osvanta_user_settings.json',
     'osvanta_temp_plot_config.json',
     'osvanta_last_session.json',
-    'assistant-codex-project.txt',
-    'assistant-project-agents.json',
-    'verified-desktop-versions.json',
 )
 
 

@@ -15,8 +15,8 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QEvent, QThread, QTimer, QUrl, Qt, Signal
-from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QKeySequence, QShortcut
+from PySide6.QtCore import QEvent, QThread, QTimer, Qt, Signal
+from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -626,38 +626,6 @@ class MainWindow(QMainWindow):
         self.resizeDocks([self.bottom_dock], [180], Qt.Orientation.Vertical)
         self.bottom_dock.hide()
 
-        # The analysis assistant: hidden until asked for, so the plot keeps
-        # its width. Right area beside the (floating) Signals window.
-        from gui.assistant import AssistantPanel
-        legacy_home = (
-            None
-            if os.environ.get(app_data.DATA_DIR_ENV_VAR)
-            or os.environ.get(app_data.LEGACY_DATA_DIR_ENV_VAR)
-            else app_data.legacy_per_user_folder()
-        )
-        self.assistant_panel = AssistantPanel(
-            project_home=app_data.per_user_folder(),
-            legacy_home=legacy_home,
-        )
-        self.assistant_dock = QDockWidget('分析助手', self)
-        self.assistant_dock.setObjectName('AssistantDock')
-        self.assistant_dock.setAllowedAreas(
-            Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea
-        )
-        self.assistant_dock.setWidget(self.assistant_panel)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea,
-                           self.assistant_dock)
-        self.assistant_dock.hide()
-        self.assistant_panel.recaptureRequested.connect(self._assistant_recapture)
-        self.assistant_panel.evidenceActivated.connect(
-            self._assistant_locate_evidence)
-        self.assistant_panel.shareRequested.connect(self._assistant_share)
-        self.assistant_panel.claudeRequested.connect(self._assistant_claude_ask)
-        self.assistant_panel.claudeDesktopCopyRequested.connect(
-            self._assistant_claude_desktop_copy)
-        # First show of a session starts from what is on screen right now.
-        self.assistant_dock.visibilityChanged.connect(self._assistant_first_show)
-
         left_title, self.left_toggle_btn = self._make_dock_title(
             'Log Explorer', '◀', self._toggle_left_panel)
         self.left_dock.setTitleBarWidget(left_title)
@@ -666,12 +634,7 @@ class MainWindow(QMainWindow):
             'Log / Diagnostics / Measurement', '▼', self._toggle_bottom_panel)
         self.bottom_dock.setTitleBarWidget(bottom_title)
 
-        assistant_title, self.assistant_close_btn = self._make_dock_title(
-            '分析助手', '✕', self.assistant_dock.hide)
-        self.assistant_dock.setTitleBarWidget(assistant_title)
-
-        self.resizeDocks([self.left_dock, self.assistant_dock],
-                         [224, 380], Qt.Orientation.Horizontal)
+        self.resizeDocks([self.left_dock], [224], Qt.Orientation.Horizontal)
 
         self.left_dock.visibilityChanged.connect(self._sync_panel_toggle_buttons)
         self.bottom_dock.visibilityChanged.connect(self._sync_panel_toggle_buttons)
@@ -821,11 +784,6 @@ class MainWindow(QMainWindow):
         self._act_explorer = self.left_dock.toggleViewAction()
         self._act_explorer.setText('Log Explorer')
         toolbar.addAction(self._act_explorer)
-        self._act_assistant = self.assistant_dock.toggleViewAction()
-        self._act_assistant.setText('Assistant')
-        self._act_assistant.setToolTip(
-            '打开分析助手：捕获当前信号与时间范围，本地分析并把证据定位回波形')
-        toolbar.addAction(self._act_assistant)
         save_blf = QAction('Save playback BLF…', self)
         save_blf.triggered.connect(self.save_playback_blf)
         self.file_menu.addAction(save_blf)
@@ -1516,9 +1474,6 @@ class MainWindow(QMainWindow):
 
     def _release_store(self) -> None:
         """Drop the decoded measurement and close the file its signals read."""
-        panel = getattr(self, 'assistant_panel', None)
-        if panel is not None:
-            panel.invalidate_context('测量已切换')
         self.playback.clear()
         self.plot_panel._playback_readout = False
         self.plot_panel.set_gap_timeout(0)
@@ -3080,114 +3035,6 @@ class MainWindow(QMainWindow):
             dmin, dmax = self._store_time_bounds()
             self.plot_panel.center_on_time(t0, half, data_min=dmin, data_max=dmax)
 
-    # ── Analysis assistant ────────────────────────────────────────────────
-
-    def _assistant_first_show(self, visible: bool) -> None:
-        if visible and not self._closing:
-            self.assistant_panel.suggest_claude_cwd(self.log_explorer.root_path)
-            if self.assistant_panel.active_backend() == 'claude':
-                self.assistant_panel.refresh_claude_models()
-            else:
-                self.assistant_panel.refresh_codex_projects()
-            self.assistant_panel.reload_reference_catalog()
-            self.assistant_panel.update_reference_preview(
-                self.store, self.measurement_path or '')
-            if not self.assistant_panel.is_running() and self.assistant_panel.context() is None:
-                self._assistant_recapture()
-
-    def _assistant_recapture(self) -> None:
-        from gui.assistant import capture_context
-        self.assistant_panel.revoke_shared()
-        context = capture_context(self)
-        self.assistant_panel.set_context(context)
-        self.assistant_panel.update_reference_preview(
-            self.store, self.measurement_path or '')
-        # Capture is the whole gesture: snapshot, freeze, analyse.
-        if self.store is not None and context.keys:
-            self.assistant_panel.start_analysis(self.store)
-
-    def _assistant_locate_evidence(self, evidence) -> None:
-        """Zoom the plot onto one piece of assistant evidence, or inspect a
-        project reference citation."""
-        from core.project_agent import ReferenceEvidence
-        if isinstance(evidence, ReferenceEvidence):
-            raw_path = evidence.local_locator
-            if ':' in raw_path:
-                head, tail = raw_path.rsplit(':', 1)
-                if tail.isdigit():
-                    raw_path = head
-            local_file = Path(raw_path.split('!/', 1)[0])
-            target_dir = local_file.parent if local_file.parent.is_dir() else None
-            box = QMessageBox(self)
-            box.setWindowTitle('项目参考资料证据')
-            box.setTextFormat(Qt.TextFormat.PlainText)
-            box.setText(f'{evidence.citation}\n{evidence.local_locator}')
-            box.setInformativeText(evidence.excerpt)
-            open_btn = (box.addButton('打开所在目录', QMessageBox.ButtonRole.ActionRole)
-                        if target_dir is not None else None)
-            box.addButton(QMessageBox.StandardButton.Close)
-            box.exec()
-            if open_btn is not None and box.clickedButton() is open_btn:
-                QDesktopServices.openUrl(QUrl.fromLocalFile(str(target_dir)))
-            return
-        from core.assistant_analysis import Evidence, measurement_source_id
-        if (not isinstance(evidence, Evidence) or self.store is None
-                or evidence.source_id != measurement_source_id(self.store)):
-            return
-        if evidence.key and evidence.key not in self.plot_panel.plotted_keys():
-            self.add_signals_to_plot([evidence.key])
-        span = abs(evidence.t1 - evidence.t0)
-        half = max(span * 0.75, 0.5)
-        dmin, dmax = self._store_time_bounds()
-        self.plot_panel.center_on_time(
-            (evidence.t0 + evidence.t1) / 2.0, half,
-            data_min=dmin, data_max=dmax)
-
-    def _freeze_assistant_snapshot(self):
-        """Freeze only the currently approved signal and time scope."""
-        from core.assistant_analysis import capture_snapshot, measurement_source_id
-        panel = self.assistant_panel
-        store = self.store
-        if store is None:
-            panel.codex_status('当前没有已解码的测量数据。')
-            return None
-        context = panel.context()
-        if (context is None or not context.keys
-                or context.source_id != measurement_source_id(store)):
-            panel.invalidate_context('采集范围不可用')
-            return None
-
-        def resolver(key):
-            try:
-                return self._resolve_source_series([key]).get(key)
-            except CalculatedSignalError:
-                return None
-
-        bound_project = panel.resolve_bound_project(store, self.measurement_path or '')
-        snapshot = capture_snapshot(store, context, resolver=resolver)
-        return snapshot, bound_project
-
-    def _assistant_share(self, question: str, project) -> None:
-        frozen = self._freeze_assistant_snapshot()
-        if frozen is None:
-            return
-        snapshot, bound_project = frozen
-        self.assistant_panel.begin_shared(snapshot, question, project, bound_project=bound_project)
-
-    def _assistant_claude_ask(self, question: str) -> None:
-        frozen = self._freeze_assistant_snapshot()
-        if frozen is None:
-            return
-        snapshot, bound_project = frozen
-        self.assistant_panel.begin_claude(snapshot, question, bound_project=bound_project)
-
-    def _assistant_claude_desktop_copy(self, question: str) -> None:
-        frozen = self._freeze_assistant_snapshot()
-        if frozen is None:
-            return
-        snapshot, bound_project = frozen
-        self.assistant_panel.begin_claude_desktop_copy(snapshot, question, bound_project=bound_project)
-
     # Export formats, in the order shown in the picker. Add a new format by
     # appending one (label, file_filter, default_ext, handler) entry — the
     # handler returns True if a file was written, False if the user backed out.
@@ -3532,8 +3379,6 @@ class MainWindow(QMainWindow):
             self._log('CSV reconstruction loaded from a single BLF; embedded matrix definitions and validity records are in use.')
         self.signal_dock.setVisible(self._signals_window_visible)
         self.store = store
-        self.assistant_panel.update_reference_preview(
-            self.store, self.measurement_path or '')
         self._prepare_playback()
         self._update_action_states()
         # Expose store immediately so pending plots and post-decode plots work
@@ -3774,7 +3619,6 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self.playback.pause()
-        self.assistant_panel.shutdown(wait_ms=0)
         self.log_explorer.cancel_file_operation()
         # Every worker thread is a child of this window, and Qt terminates the
         # application when one is destroyed while it runs. None can be

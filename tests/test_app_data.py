@@ -154,16 +154,16 @@ def test_first_start_seeds_from_legacy_osvanta_folder_non_destructively(packaged
     legacy = app_data.legacy_per_user_folder()
     legacy.mkdir(parents=True)
     legacy_settings = legacy / 'osvanta_user_settings.json'
-    legacy_agents = legacy / 'assistant-project-agents.json'
+    legacy_session = legacy / 'osvanta_last_session.json'
     legacy_settings.write_text('{"theme": "dark"}', encoding='utf-8')
-    legacy_agents.write_text('{"agents": []}', encoding='utf-8')
+    legacy_session.write_text('{"version": "1"}', encoding='utf-8')
     user.mkdir(parents=True)
     existing_settings = user / 'osvanta_user_settings.json'
     existing_settings.write_text('{"theme": "light"}', encoding='utf-8')
 
     assert app_data.folder() == user
     assert existing_settings.read_text(encoding='utf-8') == '{"theme": "light"}'
-    assert (user / 'assistant-project-agents.json').read_text(encoding='utf-8') == '{"agents": []}'
+    assert (user / 'osvanta_last_session.json').read_text(encoding='utf-8') == '{"version": "1"}'
     # Legacy folder remains intact for older packaged versions.
     assert legacy_settings.read_text(encoding='utf-8') == '{"theme": "dark"}'
-    assert legacy_agents.read_text(encoding='utf-8') == '{"agents": []}'
+    assert legacy_session.read_text(encoding='utf-8') == '{"version": "1"}'

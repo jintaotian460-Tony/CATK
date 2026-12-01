@@ -11,7 +11,7 @@ from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 
 
 AXIS_WIDTH = 64
-LIST_WIDTH = 320
+LIST_WIDTH = 420
 TEXT = '#1e242c'
 MUTED = '#8a94a0'
 

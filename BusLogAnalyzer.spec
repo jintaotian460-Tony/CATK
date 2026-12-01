@@ -210,27 +210,9 @@ memcheck_exe = EXE(
     icon=str(project_root / 'resources' / 'app_icon.ico'),
 )
 
-# Desktop launches the MCP adapter over stdin/stdout. Package a small
-# console entry point separately from the windowed Qt application.
-capture = Analysis(
-    [str(project_root / "tools" / "osvanta_capture_mcp.py")],
-    pathex=[str(project_root)],
-)
-capture_exe = EXE(
-    PYZ(capture.pure),
-    capture.scripts,
-    capture.binaries,
-    capture.datas,
-    [],
-    name="OsvantaCaptureMCP",
-    console=True,
-    upx=False,
-)
-
 coll = COLLECT(
     exe,
     memcheck_exe,
-    capture_exe,
     a.binaries,
     a.zipfiles,
     a.datas,

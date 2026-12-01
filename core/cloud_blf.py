@@ -32,6 +32,8 @@ import numpy as np
 
 PREFIX = 'OSVANTA:CLOUD:1:'
 COLUMN = re.compile(r'^([^()]+)\((.*)\)/(\d+)ms$')
+COMPACT_TAG = re.compile(r'^([0-9A-Fa-f]{3}|[0-9A-Fa-f]{8})(\d{1,3})$')
+DEFAULT_TIME_COLUMNS = ('采集时间', 'Collection Time')
 
 
 def cache_directory():
@@ -48,6 +50,36 @@ def sha256(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def _parse_column_tag(tag: str) -> tuple[str, int] | None:
+    tag = tag.strip()
+    parts = tag.rsplit('-', 2)
+    if len(parts) == 3:
+        try:
+            frame_id = int(parts[1], 16)
+        except ValueError:
+            return None
+        network = parts[2].strip()
+        return (network, frame_id) if network else None
+    compact = COMPACT_TAG.match(tag)
+    if compact:
+        id_hex, network = compact.group(1), compact.group(2)
+        frame_id = int(id_hex, 16)
+        max_id = 0x7FF if len(id_hex) == 3 else 0x1FFFFFFF
+        return (network, frame_id) if frame_id <= max_id else None
+    return None
+
+
+def _resolve_time_column(headers: list[str], configured: str | None) -> str:
+    configured = str(configured or '').strip() or DEFAULT_TIME_COLUMNS[0]
+    if configured in headers:
+        return configured
+    if configured in DEFAULT_TIME_COLUMNS:
+        matches = [c for c in DEFAULT_TIME_COLUMNS if c in headers]
+        if len(matches) == 1:
+            return matches[0]
+    raise ValueError(f'Missing timestamp column: {configured}')
+
+
 def columns(path, column_regex=None):
     from core.supplemental_csv import csv_header
     pattern = re.compile(column_regex) if isinstance(column_regex, str) else (column_regex or COLUMN)
@@ -57,14 +89,10 @@ def columns(path, column_regex=None):
         match = pattern.match(header.strip())
         if not match:
             continue
-        parts = match[2].rsplit('-', 2)
-        if len(parts) != 3:
+        parsed = _parse_column_tag(match[2])
+        if parsed is None:
             continue
-        try:
-            frame_id = int(parts[1], 16)
-        except ValueError:
-            continue
-        key = (parts[2], frame_id)
+        key = parsed
         group = groups.setdefault(key, {})
         name = match[1].strip()
         if name in group:
@@ -175,10 +203,9 @@ def convert_csv(path, settings, destination=None, progress=lambda text: None):
     path = Path(path).resolve()
     settings = copy.deepcopy(settings)
     encoding, headers, groups = columns(path, settings.get('column_regex'))
-    time_column = settings.get('time_column', '采集时间')
+    time_column = _resolve_time_column(headers, settings.get('time_column', '采集时间'))
+    time_index = headers.index(time_column)
     packed_keyword = str(settings.get('packed_keyword', 'TestData'))
-    if time_column not in headers:
-        raise ValueError(f'Missing timestamp column: {time_column}')
     matrices = []
     for spec in settings.get('matrices', []):
         spec = dict(spec)
@@ -271,7 +298,7 @@ def convert_csv(path, settings, destination=None, progress=lambda text: None):
                 raise ValueError(f'CSV row {line}: column count differs from header')
             if not any(row[index].strip() for _, _, _, _, names, _ in bound for index in names.values()):
                 continue
-            stamp = _timestamp(row[headers.index(time_column)], settings)
+            stamp = _timestamp(row[time_index], settings)
             for number, binding, message, decoded_message, names, packed in bound:
                 if not any(row[index].strip() for index in names.values()):
                     continue

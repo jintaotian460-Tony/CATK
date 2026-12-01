@@ -205,8 +205,6 @@ class ScenarioDriver(QObject):
                 yield from self._playback(record)
             elif step['op'] == 'panels':
                 self._panels(record)
-            elif step['op'] == 'assistant_entry':
-                yield from self._assistant_entry(record)
             elif step['op'] == 'signal_pane_layout':
                 yield from self._signal_pane_layout(record)
             elif step['op'] == 'explorer_hidden_load':
@@ -455,30 +453,6 @@ class ScenarioDriver(QObject):
                       bottom_tools_toggle=True, signal_list_drag=True,
                       initial_width=initial, list_widths=widths,
                       thin_height=thin, tall_height=tall, height_reopened=True)
-
-    def _assistant_entry(self, record: dict):
-        window = self._window
-        action = window._act_assistant
-        toolbar = next((item for item in action.associatedObjects() if isinstance(item, QToolBar)), None)
-        button = toolbar.widgetForAction(action) if toolbar is not None else None
-        record['assistant_visible'] = button is not None and button.isVisible()
-        action.trigger()
-        panel = window.assistant_panel
-        record['assistant_opened'] = window.assistant_dock.isVisible()
-        share = getattr(panel, 'share_btn', None)
-        record['share_visible'] = share is not None and share.isVisible()
-        desktop = panel._desktop
-        if desktop is not None:
-            record['mcp_registered'] = desktop._is_registered(desktop._servers())
-            record['bundled_adapter'] = desktop.mcp_command.is_file()
-            for _ in range(40):
-                if panel._desktop_request is None:
-                    break
-                yield from self._wait(.25)
-            combo = panel.codex_project_combo
-            record['codex_projects'] = [combo.itemText(index) for index in range(combo.count())]
-            record['desktop_only'] = not hasattr(panel, 'agent_btn') and not hasattr(panel, 'login_btn')
-        record['outcome'] = 'assistant entry checked'
 
     def _panels(self, record: dict):
         window = self._window
